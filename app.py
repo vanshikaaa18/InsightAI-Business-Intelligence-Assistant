@@ -1,580 +1,290 @@
+"""Streamlit entry point for InsightAI."""
+
+from __future__ import annotations
+
+import os
 from pathlib import Path
 
-import joblib
 import pandas as pd
+import plotly.express as px
 import streamlit as st
+
+from src.analytics import apply_filters, build_kpis, build_profile, build_summary_chart
+from src.assistant import answer_question
+from src.data_pipeline import clean_dataset, load_uploaded_file
+from src.database import DatasetStore
+from src.insights import generate_insights
+from src.modeling import choose_default_target, infer_task_type, train_model
+from src.reporting import build_excel_export, build_markdown_report
 
 
 BASE_DIR = Path(__file__).resolve().parent
-MODEL_PATH = BASE_DIR / "outputs" / "models" / "logistic_regression_churn.pkl"
-DATA_PATH = BASE_DIR / "data" / "processed" / "cleaned_customer_churn.csv"
+STORE = DatasetStore(BASE_DIR / "database" / "insightai.db")
 
 
-def load_model():
-    if not MODEL_PATH.exists():
-        raise FileNotFoundError(
-            f"Model not found at {MODEL_PATH}. Run src/train_model.py first."
-        )
-    return joblib.load(MODEL_PATH)
+def reset_workspace() -> None:
+    """Clear the active dataset while keeping historical SQLite records."""
+    for key in ("dataset", "audit", "dataset_name"):
+        st.session_state.pop(key, None)
 
 
-def load_dataset() -> pd.DataFrame | None:
-    if not DATA_PATH.exists():
-        return None
-    return pd.read_csv(DATA_PATH)
+def money(value: float) -> str:
+    return f"{value:,.2f}"
 
 
-def risk_tier(probability: float) -> tuple[str, str]:
-    if probability >= 0.65:
-        return "High Risk", "Likely to churn"
-    if probability >= 0.40:
-        return "Medium Risk", "Needs retention attention"
-    return "Low Risk", "Likely to stay"
+@st.cache_data(show_spinner=False)
+def cached_csv_export(dataframe: pd.DataFrame) -> bytes:
+    """Create a reusable CSV payload rather than rebuilding it on every interaction."""
+    return dataframe.to_csv(index=False).encode("utf-8")
 
 
-def get_feature_importance(model) -> pd.DataFrame:
-    preprocessor = model.named_steps["preprocessor"]
-    classifier = model.named_steps["classifier"]
-    feature_names = preprocessor.get_feature_names_out()
-    coefficients = classifier.coef_[0]
-
-    importance_df = pd.DataFrame(
-        {
-            "feature": feature_names,
-            "coefficient": coefficients,
-            "impact": pd.Series(coefficients).abs(),
-        }
-    ).sort_values("impact", ascending=False)
-
-    return importance_df
+@st.cache_data(show_spinner=False)
+def cached_excel_export(dataframe: pd.DataFrame, data_profile: pd.DataFrame) -> bytes:
+    return build_excel_export(dataframe, data_profile)
 
 
-st.set_page_config(
-    page_title="RetentionScope",
-    page_icon="RS",
-    layout="wide",
-    initial_sidebar_state="collapsed",
+@st.cache_data(show_spinner=False)
+def cached_report_export(dataframe: pd.DataFrame, dataset_name: str) -> bytes:
+    export_profile = build_profile(dataframe)
+    report = build_markdown_report(
+        dataframe,
+        export_profile,
+        generate_insights(dataframe, export_profile),
+        dataset_name,
+    )
+    return report.encode("utf-8")
+
+
+st.set_page_config(page_title="InsightAI | Business Intelligence", page_icon="IA", layout="wide")
+appearance = st.radio(
+    "Appearance",
+    ["Light", "Dark"],
+    horizontal=True,
+    key="appearance",
+    help="Choose a high-contrast light or dark workspace.",
 )
+
+with st.sidebar:
+    st.title("InsightAI")
+    st.caption("AI Business Intelligence Assistant")
+    st.caption("Use the Appearance control at the top of the page to switch themes.")
+    uploaded_file = st.file_uploader("Upload a CSV or Excel file", type=["csv", "xlsx", "xls"])
+    if st.button("Start a new analysis", use_container_width=True):
+        reset_workspace()
+        st.rerun()
+    st.divider()
+    st.caption("Your cleaned data is stored locally in SQLite. Uploading a file creates a new dataset snapshot.")
+
+dark_mode = appearance == "Dark"
+theme_css = """
+<style>
+  .stApp { background: radial-gradient(circle at 10% 5%, #153d38 0, transparent 28%), #0d1517; color: #e9f1ed; }
+  [data-testid="stSidebar"] { background: #111e20; border-right: 1px solid #29433f; }
+  .block-container { max-width: 1380px; padding-top: 2rem; padding-bottom: 3rem; }
+  .hero { background: linear-gradient(120deg, #174e48, #102b2d); color: #fbf8ec; border: 1px solid #35665d; border-radius: 18px; padding: 1.6rem 2rem; margin-bottom: 1rem; }
+  .hero h1 { margin: 0; font-family: Georgia, serif; letter-spacing: -.04em; }
+  .hero p { color: #c5ded4; margin: .45rem 0 0; }
+  [data-testid="stMetric"] { background: #152527; border: 1px solid #34514e; border-radius: 12px; padding: .8rem; }
+  [data-testid="stMetric"], [data-testid="stMetric"] * { color: #eef7f2 !important; }
+  .insight { background: #1a2829; border-left: 4px solid #e0ae4d; border-radius: 6px; padding: .85rem 1rem; margin-bottom: .6rem; }
+  .stTabs [data-baseweb="tab-list"] { gap: .35rem; }
+  .stTabs [data-baseweb="tab"] { color: #bed0ca; border-radius: 8px 8px 0 0; }
+  .stTabs [aria-selected="true"] { color: #f5cb72 !important; background: #1a302e; }
+  div[data-testid="stDataFrame"] { border: 1px solid #34514e; border-radius: 10px; overflow: hidden; }
+  .stTextInput input, .stTextArea textarea, [data-baseweb="select"] > div { background: #152527 !important; color: #eef7f2 !important; border-color: #466560 !important; }
+  .stRadio label, .stRadio p, .stMarkdown, .stMarkdown p { color: #e9f1ed; }
+</style>
+""" if dark_mode else """
+<style>
+  .stApp { background: radial-gradient(circle at 10% 5%, #e8f5ef 0, transparent 28%), #f7f7f2; color: #19302d; }
+  [data-testid="stSidebar"] { background: #f2f7f4; border-right: 1px solid #d3e0da; }
+  .block-container { max-width: 1380px; padding-top: 2rem; padding-bottom: 3rem; }
+  .hero { background: linear-gradient(120deg, #123c38, #1e5d54); color: #f8f5e9; border-radius: 18px; padding: 1.6rem 2rem; margin-bottom: 1rem; }
+  .hero h1 { margin: 0; font-family: Georgia, serif; letter-spacing: -.04em; }
+  .hero p { color: #d2e7dd; margin: .45rem 0 0; }
+  [data-testid="stMetric"] { background: #fff; border: 1px solid #d9dfd7; border-radius: 12px; padding: .8rem; }
+  [data-testid="stMetric"], [data-testid="stMetric"] * { color: #19302d !important; }
+  .insight { background: #fffdf5; border-left: 4px solid #d39a32; border-radius: 6px; padding: .85rem 1rem; margin-bottom: .6rem; }
+  .stTabs [data-baseweb="tab"] { border-radius: 8px 8px 0 0; }
+  .stTabs [aria-selected="true"] { color: #0e665b !important; background: #e8f2ee; }
+  div[data-testid="stDataFrame"] { border: 1px solid #d9dfd7; border-radius: 10px; overflow: hidden; }
+  .stRadio label, .stRadio p, .stMarkdown, .stMarkdown p { color: #19302d; }
+</style>
+"""
+st.markdown(theme_css, unsafe_allow_html=True)
+
+if uploaded_file is not None:
+    upload_key = f"{uploaded_file.name}-{uploaded_file.size}"
+    if st.session_state.get("upload_key") != upload_key:
+        try:
+            raw_data = load_uploaded_file(uploaded_file)
+            cleaned_data, audit = clean_dataset(raw_data)
+            dataset_name = STORE.save_dataset(cleaned_data, uploaded_file.name)
+            st.session_state.update(
+                dataset=cleaned_data,
+                audit=audit,
+                dataset_name=dataset_name,
+                upload_key=upload_key,
+            )
+            st.success(f"Loaded {len(cleaned_data):,} clean rows into SQLite table `{dataset_name}`.")
+        except Exception as exc:
+            st.error(f"We could not process this file: {exc}")
 
 st.markdown(
     """
-    <style>
-        :root {
-            --bg: #f4efe7;
-            --paper: rgba(255, 250, 244, 0.82);
-            --text: #1f2937;
-            --muted: #6b7280;
-            --line: rgba(148, 163, 184, 0.22);
-            --accent: #d96c3f;
-            --accent-dark: #b14d24;
-            --accent-soft: rgba(217, 108, 63, 0.14);
-            --green: #1f7a5c;
-            --amber: #a16207;
-            --red: #b42318;
-        }
-
-        .stApp {
-            background:
-                radial-gradient(circle at top left, rgba(217, 108, 63, 0.18), transparent 26%),
-                radial-gradient(circle at top right, rgba(31, 122, 92, 0.16), transparent 24%),
-                linear-gradient(180deg, #f9f3ea 0%, var(--bg) 48%, #eee3d1 100%);
-            color: var(--text);
-            font-family: "Segoe UI", sans-serif;
-        }
-
-        .block-container {
-            max-width: 1180px;
-            padding-top: 2rem;
-            padding-bottom: 3rem;
-        }
-
-        h1, h2, h3 {
-            font-family: "Trebuchet MS", sans-serif;
-            color: var(--text);
-            letter-spacing: -0.03em;
-        }
-
-        [data-testid="stSidebar"] {
-            display: none;
-        }
-
-        [data-testid="stHeader"] {
-            background: transparent;
-        }
-
-        .hero-shell {
-            background:
-                linear-gradient(135deg, rgba(255, 248, 238, 0.92), rgba(255, 255, 255, 0.68)),
-                linear-gradient(120deg, rgba(217, 108, 63, 0.08), rgba(31, 122, 92, 0.06));
-            border: 1px solid rgba(255, 255, 255, 0.6);
-            box-shadow: 0 18px 60px rgba(88, 65, 38, 0.12);
-            border-radius: 28px;
-            padding: 2.4rem 2.2rem;
-            margin-bottom: 1.4rem;
-            backdrop-filter: blur(10px);
-        }
-
-        .hero-kicker {
-            display: inline-flex;
-            align-items: center;
-            gap: 0.45rem;
-            padding: 0.45rem 0.8rem;
-            border-radius: 999px;
-            background: var(--accent-soft);
-            color: var(--accent-dark);
-            font-size: 0.84rem;
-            font-weight: 700;
-            text-transform: uppercase;
-            letter-spacing: 0.08em;
-            margin-bottom: 1rem;
-        }
-
-        .hero-title {
-            font-size: clamp(2.6rem, 5vw, 4.6rem);
-            line-height: 0.95;
-            margin: 0;
-        }
-
-        .hero-subtitle {
-            font-size: 1.02rem;
-            line-height: 1.8;
-            color: var(--muted);
-            max-width: 720px;
-            margin-top: 1rem;
-            margin-bottom: 1.5rem;
-        }
-
-        .hero-stats {
-            display: grid;
-            grid-template-columns: repeat(3, minmax(0, 1fr));
-            gap: 0.9rem;
-            margin-top: 1.4rem;
-        }
-
-        .hero-stat {
-            background: rgba(255, 255, 255, 0.72);
-            border: 1px solid rgba(255, 255, 255, 0.66);
-            border-radius: 18px;
-            padding: 1rem 1.1rem;
-        }
-
-        .hero-stat-label {
-            font-size: 0.78rem;
-            text-transform: uppercase;
-            letter-spacing: 0.08em;
-            color: var(--muted);
-        }
-
-        .hero-stat-value {
-            margin-top: 0.35rem;
-            font-family: 'Space Grotesk', sans-serif;
-            font-size: 1.45rem;
-            font-weight: 700;
-            color: var(--text);
-        }
-
-        .section-card {
-            background: var(--paper);
-            border: 1px solid rgba(255, 255, 255, 0.7);
-            box-shadow: 0 18px 55px rgba(111, 78, 45, 0.08);
-            border-radius: 24px;
-            padding: 1.35rem 1.2rem 1rem;
-            margin-top: 0.5rem;
-            margin-bottom: 1rem;
-            backdrop-filter: blur(8px);
-        }
-
-        .section-card h3 {
-            font-size: 1.25rem;
-            margin-bottom: 0.2rem;
-        }
-
-        .section-card p {
-            color: var(--muted);
-            font-size: 0.95rem;
-            margin-bottom: 1rem;
-        }
-
-        .stSelectbox label, .stNumberInput label, .stSlider label {
-            color: var(--text) !important;
-            font-weight: 600 !important;
-        }
-
-        div[data-baseweb="select"] > div,
-        div[data-baseweb="input"] > div,
-        .stNumberInput > div > div {
-            background: rgba(255, 255, 255, 0.92) !important;
-            border: 1px solid var(--line) !important;
-            min-height: 3.15rem;
-            border-radius: 16px !important;
-            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45);
-        }
-
-        div[data-baseweb="select"] span,
-        div[data-baseweb="select"] div,
-        div[data-baseweb="select"] p,
-        div[data-baseweb="select"] input,
-        div[data-baseweb="input"] input,
-        .stNumberInput input {
-            color: var(--text) !important;
-            -webkit-text-fill-color: var(--text) !important;
-            opacity: 1 !important;
-        }
-
-        div[data-baseweb="select"] [class*="singleValue"],
-        div[data-baseweb="select"] [class*="placeholder"],
-        div[data-baseweb="select"] [class*="valueContainer"],
-        div[data-baseweb="select"] [class*="input-container"] {
-            color: var(--text) !important;
-            -webkit-text-fill-color: var(--text) !important;
-            opacity: 1 !important;
-        }
-
-        div[data-baseweb="select"] input::placeholder,
-        div[data-baseweb="input"] input::placeholder,
-        .stNumberInput input::placeholder {
-            color: #94a3b8 !important;
-            -webkit-text-fill-color: #94a3b8 !important;
-            opacity: 1 !important;
-        }
-
-        div[data-baseweb="select"] svg,
-        .stNumberInput svg {
-            fill: var(--text) !important;
-            color: var(--text) !important;
-        }
-
-        div[data-testid="stSlider"] [role="slider"] {
-            background: var(--accent) !important;
-            border-color: var(--accent) !important;
-            box-shadow: 0 0 0 6px rgba(217, 108, 63, 0.16);
-        }
-
-        .stButton > button {
-            background: linear-gradient(135deg, #d96c3f, #b14d24) !important;
-            color: white !important;
-            border: none !important;
-            border-radius: 999px !important;
-            padding: 0.9rem 1.5rem !important;
-            min-height: 3.2rem;
-            font-weight: 700 !important;
-            font-size: 1rem !important;
-            box-shadow: 0 16px 32px rgba(177, 77, 36, 0.24);
-        }
-
-        .stButton > button:hover {
-            transform: translateY(-1px);
-            box-shadow: 0 20px 36px rgba(177, 77, 36, 0.28);
-        }
-
-        .result-shell {
-            margin-top: 1.4rem;
-            border-radius: 28px;
-            padding: 1.6rem;
-            border: 1px solid rgba(255, 255, 255, 0.7);
-            box-shadow: 0 18px 55px rgba(111, 78, 45, 0.09);
-            background: linear-gradient(135deg, rgba(255,255,255,0.84), rgba(255,249,242,0.78));
-        }
-
-        .result-grid {
-            display: grid;
-            grid-template-columns: 1.4fr 1fr 1fr;
-            gap: 1rem;
-            margin-top: 1.1rem;
-        }
-
-        .result-card {
-            background: rgba(255, 255, 255, 0.86);
-            border-radius: 20px;
-            padding: 1.15rem;
-            border: 1px solid rgba(255, 255, 255, 0.7);
-        }
-
-        .result-label {
-            color: var(--muted);
-            font-size: 0.78rem;
-            letter-spacing: 0.08em;
-            text-transform: uppercase;
-            margin-bottom: 0.45rem;
-        }
-
-        .result-value {
-            font-family: 'Space Grotesk', sans-serif;
-            font-size: 2rem;
-            line-height: 1;
-            margin: 0;
-        }
-
-        .tier-high { color: var(--red); }
-        .tier-medium { color: var(--amber); }
-        .tier-low { color: var(--green); }
-
-        .helper-copy {
-            color: var(--muted);
-            line-height: 1.7;
-            font-size: 0.95rem;
-        }
-
-        .spacer-8 {
-            height: 0.5rem;
-        }
-
-        @media (max-width: 900px) {
-            .hero-stats,
-            .result-grid {
-                grid-template-columns: 1fr;
-            }
-
-            .hero-shell {
-                padding: 1.6rem;
-            }
-        }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-model = load_model()
-dataset = load_dataset()
-importance_df = get_feature_importance(model)
-
-st.markdown(
-    """
-    <section class="hero-shell">
-        <div class="hero-kicker">RetentionScope | Customer Intelligence</div>
-        <h1 class="hero-title">Predict churn before customers quietly leave.</h1>
-        <p class="hero-subtitle">
-            A portfolio-style retention dashboard that turns customer attributes into a clear churn-risk signal.
-            Use it like an internal product page: enter customer details, review the risk level, and identify
-            where retention teams should intervene first.
-        </p>
-        <div class="hero-stats">
-            <div class="hero-stat">
-                <div class="hero-stat-label">Prediction Engine</div>
-                <div class="hero-stat-value">Logistic Regression</div>
-            </div>
-            <div class="hero-stat">
-                <div class="hero-stat-label">Decision Focus</div>
-                <div class="hero-stat-value">Retention Prioritization</div>
-            </div>
-            <div class="hero-stat">
-                <div class="hero-stat-label">Experience</div>
-                <div class="hero-stat-value">Interactive Web Demo</div>
-            </div>
-        </div>
+    <section class="hero">
+      <h1>Make the next business decision clearer.</h1>
+      <p>Upload operational data, inspect its quality, explore performance, and ask focused business questions without writing SQL.</p>
     </section>
     """,
     unsafe_allow_html=True,
 )
 
-intro_left, intro_right = st.columns([1.3, 0.9], gap="large")
-with intro_left:
-    st.markdown(
-        """
-        <div class="helper-copy">
-            Fill out the profile below to estimate churn probability and classify the customer into a practical
-            risk tier. The layout is grouped like a real internal tool so it feels closer to a business dashboard
-            than a default form.
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-with intro_right:
-    st.info(
-        "Best flow: complete the profile, run prediction, then use the probability and tier to suggest retention actions."
-    )
+if "dataset" not in st.session_state:
+    st.info("Upload a CSV or Excel workbook from the sidebar to begin. InsightAI supports retail, HR, finance, healthcare, e-commerce, and other tabular datasets.")
+    st.stop()
 
-tab_dashboard, tab_predictor, tab_model = st.tabs(
-    ["Insights Dashboard", "Predict Customer", "Model Signals"]
+df: pd.DataFrame = st.session_state.dataset
+audit = st.session_state.audit
+profile = build_profile(df)
+
+tab_overview, tab_explore, tab_data, tab_predict, tab_assistant, tab_report = st.tabs(
+    ["Overview", "Explore", "Data Quality", "Predict", "Ask InsightAI", "Export"]
 )
 
-with tab_dashboard:
-    st.subheader("Churn Overview")
-    if dataset is None:
-        st.warning("Processed data not found. Run `python src/data_prep.py` to unlock the dashboard charts.")
+with tab_overview:
+    st.subheader("Executive overview")
+    st.caption(f"Active dataset: `{st.session_state.dataset_name}` | {len(df):,} rows | {len(df.columns):,} columns")
+    kpis = build_kpis(df, profile)
+    for start in range(0, len(kpis), 2):
+        cards = st.columns(2)
+        for card, (label, value, note) in zip(cards, kpis[start : start + 2]):
+            card.metric(label, value, note)
+
+    left, right = st.columns([1.35, 1])
+    with left:
+        st.subheader("Business insights")
+        insights = generate_insights(df, profile)
+        for insight in insights:
+            st.markdown(f"<div class='insight'>{insight}</div>", unsafe_allow_html=True)
+    with right:
+        st.subheader("Data profile")
+        st.dataframe(profile["columns"], use_container_width=True, hide_index=True)
+
+    chart = build_summary_chart(df, profile, dark_mode=dark_mode)
+    if chart is not None:
+        st.plotly_chart(chart, use_container_width=True)
+
+with tab_explore:
+    st.subheader("Interactive exploration")
+    dimensions = profile["categorical_columns"] + profile["datetime_columns"]
+    measures = profile["numeric_columns"]
+    filter_column = st.selectbox("Filter by", ["No filter"] + dimensions)
+    working = df.copy()
+    if filter_column != "No filter":
+        choices = sorted(df[filter_column].dropna().astype(str).unique().tolist())
+        selected = st.multiselect("Keep values", choices, default=choices)
+        working = apply_filters(df, filter_column, selected)
+
+    if dimensions and measures:
+        chart_type = st.selectbox("Chart", ["Bar", "Line", "Scatter", "Histogram"])
+        if chart_type == "Histogram":
+            column = st.selectbox("Measure", measures)
+            figure = px.histogram(working, x=column, nbins=30, color_discrete_sequence=["#157a6e"])
+        elif chart_type == "Scatter":
+            x_axis = st.selectbox("X axis", measures, key="scatter_x")
+            y_axis = st.selectbox("Y axis", measures, index=min(1, len(measures) - 1), key="scatter_y")
+            color = st.selectbox("Colour", ["None"] + dimensions)
+            figure = px.scatter(working, x=x_axis, y=y_axis, color=None if color == "None" else color)
+        else:
+            dimension = st.selectbox("Group by", dimensions)
+            measure = st.selectbox("Measure", measures)
+            aggregation = st.selectbox("Aggregation", ["sum", "mean", "count"])
+            if aggregation == "count":
+                summary = working.groupby(dimension, dropna=False).size().reset_index(name="Records")
+                value = "Records"
+            else:
+                summary = working.groupby(dimension, dropna=False)[measure].agg(aggregation).reset_index()
+                value = measure
+            summary = summary.sort_values(value, ascending=False).head(30)
+            figure = px.bar(summary, x=dimension, y=value) if chart_type == "Bar" else px.line(summary, x=dimension, y=value, markers=True)
+        figure.update_layout(template="plotly_dark" if dark_mode else "plotly_white", margin=dict(l=10, r=10, t=35, b=10))
+        st.plotly_chart(figure, use_container_width=True)
     else:
-        churn_rate = (dataset["Churn"] == "Yes").mean()
-        avg_monthly = dataset["MonthlyCharges"].mean()
-        avg_tenure = dataset["tenure"].mean()
+        st.warning("Add at least one numeric and one categorical/date column to use the chart builder.")
 
-        metric_a, metric_b, metric_c = st.columns(3)
-        metric_a.metric("Churn Rate", f"{churn_rate:.1%}")
-        metric_b.metric("Avg Monthly Charges", f"${avg_monthly:.2f}")
-        metric_c.metric("Avg Tenure", f"{avg_tenure:.1f} months")
+    st.subheader("Filtered records")
+    st.dataframe(working, use_container_width=True, hide_index=True, height=360)
 
-        chart_col1, chart_col2 = st.columns(2, gap="large")
-        with chart_col1:
-            st.caption("Churn by contract type")
-            contract_view = pd.crosstab(dataset["Contract"], dataset["Churn"])
-            st.bar_chart(contract_view)
+with tab_data:
+    st.subheader("Cleaning audit")
+    audit_cards = st.columns(4)
+    audit_cards[0].metric("Original rows", audit["original_rows"])
+    audit_cards[1].metric("Duplicates removed", audit["duplicates_removed"])
+    audit_cards[2].metric("Missing values filled", audit["missing_values_filled"])
+    audit_cards[3].metric("Rows retained", audit["final_rows"])
+    st.dataframe(audit["column_changes"], use_container_width=True, hide_index=True)
+    st.subheader("SQL query workspace")
+    st.caption("Run read-only SELECT queries against the active SQLite table. This keeps exploration safe and reproducible.")
+    default_query = f'SELECT * FROM "{st.session_state.dataset_name}" LIMIT 20'
+    query = st.text_area("SQL", value=default_query, height=100)
+    if st.button("Run query"):
+        try:
+            st.dataframe(STORE.query(query), use_container_width=True, hide_index=True)
+        except Exception as exc:
+            st.error(str(exc))
 
-        with chart_col2:
-            st.caption("Average monthly charges by churn status")
-            charges_view = (
-                dataset.groupby("Churn", as_index=False)["MonthlyCharges"].mean().set_index("Churn")
-            )
-            st.bar_chart(charges_view)
+with tab_predict:
+    st.subheader("Predictive modeling workspace")
+    st.caption("Train a validation-first baseline model on the uploaded data. This score is measured on unseen rows, not a promise of 99% accuracy.")
+    default_target = choose_default_target(df)
+    target_column = st.selectbox("Outcome to predict", df.columns, index=df.columns.get_loc(default_target), help="Choose a business outcome such as status, churn, loan_status, sales, or profit.")
+    predicted_task = infer_task_type(df[target_column])
+    st.info(f"InsightAI detected a **{predicted_task}** task for `{target_column}`. Date columns are excluded from this first baseline to avoid unreliable raw timestamps.")
+    if st.button("Train and validate model", type="primary"):
+        try:
+            with st.spinner("Training on 80% of records and validating on the remaining 20%..."):
+                st.session_state.model_result = train_model(df, target_column)
+                st.session_state.model_target = target_column
+        except Exception as exc:
+            st.error(f"Model training could not complete: {exc}")
+    if "model_result" in st.session_state:
+        result = st.session_state.model_result
+        first_metric, second_metric = st.columns(2)
+        primary_label, primary_score = result["metrics"]["Primary score"]
+        secondary_label, secondary_score = result["metrics"][next(key for key in result["metrics"] if key != "Primary score")]
+        first_metric.metric(primary_label, f"{primary_score:.1%}" if result["task_type"] == "classification" else f"{primary_score:.3f}", f"{result['validation_rows']:,} unseen validation rows")
+        first_metric.caption("A score near 99% is only credible when it holds on unseen data and makes business sense. Check class balance and leakage before using it.")
+        second_metric.metric(secondary_label, f"{secondary_score:.1%}" if result["task_type"] == "classification" else f"{secondary_score:,.3f}", f"{result['train_rows']:,} training rows")
+        left, right = st.columns(2)
+        with left:
+            st.subheader("Most influential features")
+            st.plotly_chart(px.bar(result["importance"].sort_values("Importance"), x="Importance", y="Feature", orientation="h", color_discrete_sequence=["#157a6e"]), use_container_width=True)
+        with right:
+            st.subheader("Validation sample")
+            st.dataframe(result["comparison"].head(20), use_container_width=True, hide_index=True)
 
-        chart_col3, chart_col4 = st.columns(2, gap="large")
-        with chart_col3:
-            st.caption("Churn by internet service")
-            internet_view = pd.crosstab(dataset["InternetService"], dataset["Churn"])
-            st.bar_chart(internet_view)
+with tab_assistant:
+    st.subheader("Ask InsightAI")
+    st.caption("Examples: “Which category has the highest sales?”, “What is the average profit by region?”, or “Are there missing values?”")
+    question = st.text_input("Business question")
+    if st.button("Ask", type="primary") and question.strip():
+        with st.spinner("Reviewing the dataset..."):
+            response = answer_question(question, df, profile, api_key=os.getenv("OPENAI_API_KEY"))
+        st.markdown(response)
+    st.info("Without an API key, InsightAI uses a transparent local analytics assistant. Set `OPENAI_API_KEY` to enable optional LLM-written responses.")
 
-        with chart_col4:
-            st.caption("Average tenure by churn status")
-            tenure_view = dataset.groupby("Churn", as_index=False)["tenure"].mean().set_index("Churn")
-            st.bar_chart(tenure_view)
-
-        st.caption("Snapshot of the processed churn dataset")
-        st.dataframe(dataset.head(10), use_container_width=True)
-
-with tab_predictor:
-    profile_col, services_col, billing_col = st.columns(3, gap="large")
-
-    with profile_col:
-        st.markdown(
-            """
-            <div class="section-card">
-                <h3>Customer Profile</h3>
-                <p>Basic demographics and relationship context that often shape churn behavior.</p>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        gender = st.selectbox("Gender", ["Female", "Male"])
-        senior_citizen = st.selectbox(
-            "Senior Citizen", [0, 1], format_func=lambda x: "Yes" if x == 1 else "No"
-        )
-        partner = st.selectbox("Partner", ["Yes", "No"])
-        dependents = st.selectbox("Dependents", ["Yes", "No"])
-        tenure = st.slider("Tenure (months)", 0, 72, 12)
-
-    with services_col:
-        st.markdown(
-            """
-            <div class="section-card">
-                <h3>Service Mix</h3>
-                <p>Connectivity, support, and add-on services that influence overall customer stickiness.</p>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        phone_service = st.selectbox("Phone Service", ["Yes", "No"])
-        multiple_lines = st.selectbox("Multiple Lines", ["No", "Yes", "No phone service"])
-        internet_service = st.selectbox("Internet Service", ["DSL", "Fiber optic", "No"])
-        online_security = st.selectbox("Online Security", ["No", "Yes", "No internet service"])
-        online_backup = st.selectbox("Online Backup", ["No", "Yes", "No internet service"])
-        tech_support = st.selectbox("Tech Support", ["No", "Yes", "No internet service"])
-
-    with billing_col:
-        st.markdown(
-            """
-            <div class="section-card">
-                <h3>Billing and Plan</h3>
-                <p>Commercial details that are strongly correlated with cancellation patterns and renewal risk.</p>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        device_protection = st.selectbox("Device Protection", ["No", "Yes", "No internet service"])
-        streaming_tv = st.selectbox("Streaming TV", ["No", "Yes", "No internet service"])
-        streaming_movies = st.selectbox("Streaming Movies", ["No", "Yes", "No internet service"])
-        contract = st.selectbox("Contract", ["Month-to-month", "One year", "Two year"])
-        paperless_billing = st.selectbox("Paperless Billing", ["Yes", "No"])
-        payment_method = st.selectbox(
-            "Payment Method",
-            [
-                "Electronic check",
-                "Mailed check",
-                "Bank transfer (automatic)",
-                "Credit card (automatic)",
-            ],
-        )
-
-    metric_col1, metric_col2 = st.columns(2, gap="large")
-    st.markdown('<div class="spacer-8"></div>', unsafe_allow_html=True)
-    with metric_col1:
-        monthly_charges = st.number_input("Monthly Charges", min_value=0.0, value=70.0, step=1.0)
-    with metric_col2:
-        total_charges = st.number_input("Total Charges", min_value=0.0, value=1000.0, step=10.0)
-
-    predict_now = st.button("Predict Churn Risk")
-
-    if predict_now:
-        input_df = pd.DataFrame(
-            [
-                {
-                    "gender": gender,
-                    "SeniorCitizen": senior_citizen,
-                    "Partner": partner,
-                    "Dependents": dependents,
-                    "tenure": tenure,
-                    "PhoneService": phone_service,
-                    "MultipleLines": multiple_lines,
-                    "InternetService": internet_service,
-                    "OnlineSecurity": online_security,
-                    "OnlineBackup": online_backup,
-                    "DeviceProtection": device_protection,
-                    "TechSupport": tech_support,
-                    "StreamingTV": streaming_tv,
-                    "StreamingMovies": streaming_movies,
-                    "Contract": contract,
-                    "PaperlessBilling": paperless_billing,
-                    "PaymentMethod": payment_method,
-                    "MonthlyCharges": monthly_charges,
-                    "TotalCharges": total_charges,
-                }
-            ]
-        )
-
-        probability = float(model.predict_proba(input_df)[0][1])
-        tier, summary = risk_tier(probability)
-        prediction = int(model.predict(input_df)[0])
-        tier_class = (
-            "tier-high" if tier == "High Risk" else "tier-medium" if tier == "Medium Risk" else "tier-low"
-        )
-
-        st.markdown(
-            f"""
-            <section class="result-shell">
-                <h2>Prediction Result</h2>
-                <p class="helper-copy">
-                    This section translates the model output into a business-friendly readout that a support or retention team could act on.
-                </p>
-                <div class="result-grid">
-                    <div class="result-card">
-                        <div class="result-label">Risk Tier</div>
-                        <p class="result-value {tier_class}">{tier}</p>
-                        <p class="helper-copy">{summary}</p>
-                    </div>
-                    <div class="result-card">
-                        <div class="result-label">Churn Probability</div>
-                        <p class="result-value">{probability:.1%}</p>
-                        <p class="helper-copy">Estimated probability that this customer may churn.</p>
-                    </div>
-                    <div class="result-card">
-                        <div class="result-label">Model Decision</div>
-                        <p class="result-value">{'Churn' if prediction == 1 else 'Stay'}</p>
-                        <p class="helper-copy">Binary prediction from the trained classifier.</p>
-                    </div>
-                </div>
-            </section>
-            """,
-            unsafe_allow_html=True,
-        )
-
-with tab_model:
-    st.subheader("Feature Importance")
-    st.caption("Top drivers from the logistic regression baseline, ranked by absolute coefficient magnitude.")
-
-    top_features = importance_df.head(12).copy()
-    top_features["signed impact"] = top_features["coefficient"]
-    feature_chart = top_features.set_index("feature")[["signed impact"]]
-    st.bar_chart(feature_chart)
-
-    st.dataframe(
-        top_features[["feature", "coefficient", "impact"]],
-        use_container_width=True,
-        hide_index=True,
-    )
+with tab_report:
+    st.subheader("Download your analysis")
+    st.caption("Exports are generated once and cached, so repeat downloads are immediate.")
+    with st.spinner("Preparing export files..."):
+        csv_data = cached_csv_export(df)
+        excel_data = cached_excel_export(df, profile["columns"])
+        report_data = cached_report_export(df, st.session_state.dataset_name)
+        profile_data = cached_csv_export(profile["columns"])
+    export_columns = st.columns(2)
+    export_columns[0].download_button("Download cleaned data (CSV)", csv_data, "insightai_cleaned_data.csv", "text/csv", use_container_width=True)
+    export_columns[1].download_button("Download analysis workbook (Excel)", excel_data, "insightai_analysis.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
+    export_columns = st.columns(2)
+    export_columns[0].download_button("Download business report (Markdown)", report_data, "insightai_business_report.md", "text/markdown", use_container_width=True)
+    export_columns[1].download_button("Download data profile (CSV)", profile_data, "insightai_data_profile.csv", "text/csv", use_container_width=True)
